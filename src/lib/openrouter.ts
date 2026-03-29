@@ -1,0 +1,114 @@
+import type { ChatMessage } from '../types/ai'
+
+const BASE_URL = 'https://openrouter.ai/api/v1'
+
+const HEADERS = (apiKey: string) => ({
+  Authorization: `Bearer ${apiKey}`,
+  'Content-Type': 'application/json',
+  'HTTP-Referer': 'https://solai.gamandeep.xyz',
+  'X-Title': 'SOLAI Wallet',
+})
+
+export async function streamChat(
+  messages: ChatMessage[],
+  apiKey: string,
+  model = 'openai/gpt-4o-mini',
+  onChunk: (text: string) => void,
+  onDone: () => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const payload = messages.map(m => ({ role: m.role, content: m.content }))
+  const res = await fetch(`${BASE_URL}/chat/completions`, {
+    method: 'POST',
+    headers: HEADERS(apiKey),
+    body: JSON.stringify({ model, messages: payload, stream: true }),
+    signal,
+  })
+
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}))
+    if (res.status === 401) throw new Error('Invalid API key — check Settings')
+    if (res.status === 429) throw new Error('Rate limit reached — try again in a moment')
+    if (res.status === 402) throw new Error('Insufficient credits on OpenRouter')
+    throw new Error(body?.error?.message || `OpenRouter error ${res.status}`)
+  }
+
+  if (!res.body || typeof (res.body as any).getReader !== 'function') {
+    const text = await res.text()
+    if (text.includes('data:')) {
+      const lines = text.split('\n')
+      for (const line of lines) {
+        if (!line.startsWith('data:')) continue
+        const data = line.replace(/^data:\s*/, '')
+        if (data === '[DONE]') break
+        try {
+          const chunk = JSON.parse(data)
+          const delta = chunk.choices?.[0]?.delta?.content ?? ''
+          if (delta) onChunk(delta)
+        } catch {}
+      }
+      onDone()
+      return
+    }
+    try {
+      const data = JSON.parse(text)
+      const content = data.choices?.[0]?.message?.content ?? ''
+      if (content) onChunk(content)
+    } catch {}
+    onDone()
+    return
+  }
+  const reader = (res.body as any).getReader()
+  const decoder = new TextDecoder()
+  let buffer = ''
+
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+    buffer += decoder.decode(value, { stream: true })
+    const lines = buffer.split('\n')
+    buffer = lines.pop()!
+    for (const line of lines) {
+      if (!line.startsWith('data: ')) continue
+      const data = line.slice(6)
+      if (data === '[DONE]') { onDone(); return }
+      try {
+        const chunk = JSON.parse(data)
+        const delta = chunk.choices?.[0]?.delta?.content ?? ''
+        if (delta) onChunk(delta)
+      } catch {}
+    }
+  }
+  onDone()
+}
+
+export interface ToolCall {
+  id: string
+  type: 'function'
+  function: { name: string; arguments: string }
+}
+
+export async function callWithTools(
+  messages: Array<{ role: string; content: string }>,
+  apiKey: string,
+  model: string,
+  tools: unknown[]
+): Promise<{ content: string | null; toolCalls: ToolCall[] | null }> {
+  const res = await fetch(`${BASE_URL}/chat/completions`, {
+    method: 'POST',
+    headers: HEADERS(apiKey),
+    body: JSON.stringify({ model, messages, tools, tool_choice: 'auto', stream: false }),
+  })
+
+  if (!res.ok) {
+    const body = await res.json().catch(() => ({}))
+    if (res.status === 401) throw new Error('Invalid API key — check Settings')
+    if (res.status === 429) throw new Error('Rate limit reached — try again in a moment')
+    if (res.status === 402) throw new Error('Insufficient credits on OpenRouter')
+    throw new Error(body?.error?.message || `OpenRouter error ${res.status}`)
+  }
+
+  const data = await res.json()
+  const message = data.choices?.[0]?.message
+  return { content: message?.content ?? null, toolCalls: message?.tool_calls ?? null }
+}
